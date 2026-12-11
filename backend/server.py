@@ -554,6 +554,98 @@ def _format_time_human(iso_value: str, timezone_offset_minutes: int = 0) -> str:
 
 
 # -----------------------------------------------------------------------------
+# Place classification (Home / Work / Frequent / Occasional)
+# -----------------------------------------------------------------------------
+PLACE_CLUSTER_RADIUS_M = 150
+PLACE_HISTORY_DAYS = 30
+PLACE_SAMPLE_MINUTES = 10
+
+
+def classify_places(visits: List[dict], tz_name: str) -> List[dict]:
+    """Group visits into places and label each one Home, Work, Frequent or Occasional.
+
+    Each visit is sampled every PLACE_SAMPLE_MINUTES in the user's local time:
+    - Home: most hours at night (22:00-06:00), on at least 2 different days.
+    - Work: most hours on weekdays 09:00-17:00 (not Home), on at least 2 days.
+    - Frequent: any other place seen on at least 3 different days.
+    - Occasional: everything else.
+    """
+    tz = ZoneInfo(tz_name)
+    step = timedelta(minutes=PLACE_SAMPLE_MINUTES)
+    step_h = PLACE_SAMPLE_MINUTES / 60
+    places: List[dict] = []
+
+    for visit in visits:
+        try:
+            start = datetime.fromisoformat(visit["started_at"].replace("Z", "+00:00"))
+            end = datetime.fromisoformat(visit["ended_at"].replace("Z", "+00:00"))
+            lat, lng = visit["center_lat"], visit["center_lng"]
+        except (KeyError, ValueError, AttributeError):
+            continue
+
+        place = next(
+            (p for p in places if haversine_m(p["lat"], p["lng"], lat, lng) <= PLACE_CLUSTER_RADIUS_M),
+            None,
+        )
+        if place is None:
+            place = {
+                "lat": lat,
+                "lng": lng,
+                "place_name": visit.get("place_name"),
+                "days": set(),
+                "night_hours": 0.0,
+                "work_hours": 0.0,
+                "visit_ids": [],
+            }
+            places.append(place)
+        place["visit_ids"].append(visit.get("id"))
+        # A day counts once per visit, by its local start date, so one overnight stay is one day.
+        place["days"].add(start.astimezone(tz).date())
+
+        t = start
+        while t < end:
+            local = t.astimezone(tz)
+            if hour_in_window(local.hour, 22, 6):
+                place["night_hours"] += step_h
+            if local.weekday() < 5 and hour_in_window(local.hour, 9, 17):
+                place["work_hours"] += step_h
+            t += step
+
+    home = max(
+        (p for p in places if p["night_hours"] > 0 and len(p["days"]) >= 2),
+        key=lambda p: p["night_hours"],
+        default=None,
+    )
+    work = max(
+        (p for p in places if p is not home and p["work_hours"] > 0 and len(p["days"]) >= 2),
+        key=lambda p: p["work_hours"],
+        default=None,
+    )
+
+    result: List[dict] = []
+    for p in places:
+        if p is home:
+            place_type = "home"
+        elif p is work:
+            place_type = "work"
+        elif len(p["days"]) >= 3:
+            place_type = "frequent"
+        else:
+            place_type = "occasional"
+        result.append({
+            "lat": p["lat"],
+            "lng": p["lng"],
+            "place_name": p["place_name"],
+            "place_type": place_type,
+            "days_visited": len(p["days"]),
+            "night_hours": round(p["night_hours"], 1),
+            "work_hours": round(p["work_hours"], 1),
+            "visit_ids": p["visit_ids"],
+        })
+    return result
+
+
+# -----------------------------------------------------------------------------
 # Geocoding
 # -----------------------------------------------------------------------------
 async def reverse_geocode(lat: float, lng: float) -> dict:
@@ -1038,10 +1130,22 @@ async def get_timeline(
     async for visit in cursor:
         visits.append(visit)
 
+    # Home/Work labels are inferences, so only the owner sees them.
+    place_type_by_visit: Dict[str, str] = {}
+    if target_id == current_user["id"]:
+        history_cursor = visits_col.find(
+            {"user_id": target_id, "started_at": {"$gte": utc_iso(utc_now() - timedelta(days=PLACE_HISTORY_DAYS))}},
+            {"_id": 0},
+        ).limit(2000)
+        history = [v async for v in history_cursor]
+        for place in classify_places(history, target_timezone):
+            for visit_id in place["visit_ids"]:
+                place_type_by_visit[visit_id] = place["place_type"]
+
     visits.reverse()
     items: List[dict] = []
     for index, visit in enumerate(visits):
-        items.append({**visit, "type": "visit"})
+        items.append({**visit, "type": "visit", "place_type": place_type_by_visit.get(visit["id"])})
         if index >= len(visits) - 1:
             continue
         nxt = visits[index + 1]
@@ -1072,6 +1176,22 @@ async def get_timeline(
 
     items.reverse()
     return {"visits": items, "timezone": target_timezone}
+
+
+@api.get("/locations/places")
+async def get_places(current_user: dict = Depends(get_current_user)) -> dict:
+    """The current user's own places from the last 30 days, labeled Home/Work/Frequent/Occasional."""
+    uid = current_user["id"]
+    tz_name = await timezone_for_user(uid, current_user)
+    cursor = visits_col.find(
+        {"user_id": uid, "started_at": {"$gte": utc_iso(utc_now() - timedelta(days=PLACE_HISTORY_DAYS))}},
+        {"_id": 0},
+    ).limit(2000)
+    history = [v async for v in cursor]
+    places = classify_places(history, tz_name)
+    for place in places:
+        place.pop("visit_ids", None)
+    return {"places": places, "timezone": tz_name}
 
 
 @api.get("/locations/latest")
