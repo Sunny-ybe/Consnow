@@ -202,7 +202,10 @@ async def startup_indexes() -> None:
     await users_col.create_index([("email", ASCENDING)], unique=True)
     await users_col.create_index([("username", ASCENDING)], unique=True)
     await friendships_col.create_index([("id", ASCENDING)], unique=True)
-    await friendships_col.create_index([("pair", ASCENDING)], unique=True)
+    # Unique per ordered pair (pair_key sorts ids). A unique index on the array
+    # itself is multikey and would make each user id unique across friendships.
+    await friendships_col.create_index([("pair.0", ASCENDING), ("pair.1", ASCENDING)], unique=True)
+    await friendships_col.create_index([("pair", ASCENDING)])
     await friendships_col.create_index([("requester_id", ASCENDING), ("target_id", ASCENDING)])
     await locations_col.create_index([("user_id", ASCENDING), ("timestamp", DESCENDING)])
     await visits_col.create_index([("user_id", ASCENDING), ("started_at", DESCENDING)])
