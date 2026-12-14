@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from server import (  # noqa: E402
     SHARING_HOURS_MAX_SCAN,
     SharingHours,
+    clip_visit,
     collect_within_hours,
     sharing_hours_for,
 )
@@ -30,47 +31,55 @@ def phx(day: int, hour: int, minute: int = 0) -> str:
     return f"2026-12-{day + utc_hour // 24:02d}T{utc_hour % 24:02d}:{minute:02d}:00+00:00"
 
 
+def local(parts):
+    """Clipped parts as Phoenix 'day HH:MM' pairs, for readable asserts."""
+    return [(s.strftime("%d %H:%M"), e.strftime("%d %H:%M")) for s, e in parts]
+
+
 # --- the bug this fixes ------------------------------------------------------
 
 def test_last_nights_visit_is_hidden_from_a_nine_to_five_friend():
-    assert not NINE_TO_FIVE.covers(phx(10, 23), phx(10, 23, 45))
+    assert NINE_TO_FIVE.clip(phx(10, 23), phx(10, 23, 45)) == []
 
 
-def test_a_visit_inside_the_hours_is_shown():
-    assert NINE_TO_FIVE.covers(phx(11, 10), phx(11, 12))
+def test_a_visit_inside_the_hours_is_shown_whole():
+    assert local(NINE_TO_FIVE.clip(phx(11, 10), phx(11, 12))) == [("11 10:00", "11 12:00")]
 
 
-# --- edges --------------------------------------------------------------------
+# --- visits that cross the edge of the hours are cut, not hidden -------------
 
-def test_a_visit_that_runs_past_closing_is_hidden():
-    assert not NINE_TO_FIVE.covers(phx(11, 16), phx(11, 19))
-
-
-def test_a_visit_that_starts_before_opening_is_hidden():
-    assert not NINE_TO_FIVE.covers(phx(11, 8, 30), phx(11, 10))
+def test_gym_from_4_45_to_7_shows_4_45_to_5():
+    assert local(NINE_TO_FIVE.clip(phx(11, 16, 45), phx(11, 19))) == [("11 16:45", "11 17:00")]
 
 
-def test_a_visit_ending_exactly_at_closing_is_shown():
-    assert NINE_TO_FIVE.covers(phx(11, 16), phx(11, 17))
+def test_a_visit_that_starts_before_opening_shows_from_opening():
+    assert local(NINE_TO_FIVE.clip(phx(11, 8, 30), phx(11, 10))) == [("11 09:00", "11 10:00")]
+
+
+def test_a_visit_across_a_night_shows_both_days_but_not_the_night():
+    parts = NINE_TO_FIVE.clip(phx(10, 16), phx(11, 10))
+    assert local(parts) == [("10 16:00", "10 17:00"), ("11 09:00", "11 10:00")]
+
+
+def test_overnight_hours_cover_a_visit_across_midnight():
+    assert local(OVERNIGHT.clip(phx(10, 23), phx(11, 5))) == [("10 23:00", "11 05:00")]
+
+
+# --- readings, and visits made of a single reading ----------------------------
+
+def test_a_reading_inside_the_hours_is_kept():
+    assert len(NINE_TO_FIVE.clip(phx(11, 10))) == 1
 
 
 def test_a_reading_at_closing_time_is_hidden():
     # Matches the existing rule: 9 to 5 means hours 9 through 16.
-    assert not NINE_TO_FIVE.covers(phx(11, 17))
+    assert NINE_TO_FIVE.clip(phx(11, 17)) == []
+    assert OVERNIGHT.clip(phx(11, 12)) == []
 
 
-def test_overnight_hours_cover_a_visit_across_midnight():
-    assert OVERNIGHT.covers(phx(10, 23), phx(11, 5))
-    assert not OVERNIGHT.covers(phx(11, 12))
-
-
-def test_a_visit_spanning_two_days_of_hours_is_hidden():
-    # Inside 9-5 at both ends, but it covers the night in between.
-    assert not NINE_TO_FIVE.covers(phx(10, 16), phx(11, 10))
-
-
-def test_a_visit_with_no_end_counts_as_a_moment():
-    assert NINE_TO_FIVE.covers(phx(11, 10), None)
+def test_a_visit_with_one_reading_counts_as_a_moment():
+    assert len(NINE_TO_FIVE.clip(phx(11, 10), phx(11, 10))) == 1
+    assert NINE_TO_FIVE.clip(phx(11, 23), phx(11, 23)) == []
 
 
 # --- which friendships have hours --------------------------------------------
@@ -91,6 +100,27 @@ def test_hours_are_read_for_the_owner_only():
     }
     assert sharing_hours_for(friendship, "a", PHX) == NINE_TO_FIVE
     assert sharing_hours_for(friendship, "b", PHX) is None
+
+
+# --- cutting a visit ---------------------------------------------------------
+
+GYM = {
+    "id": "gym", "started_at": phx(11, 16, 45), "ended_at": phx(11, 19),
+    "center_lat": 33.40, "center_lng": -111.90, "last_lat": 33.41, "last_lng": -111.91,
+}
+
+
+def test_a_cut_visit_hides_where_they_were_after_closing():
+    (start, end), = NINE_TO_FIVE.clip(GYM["started_at"], GYM["ended_at"])
+    part = clip_visit(GYM, start, end)
+    assert part["ended_at"] == phx(11, 17)
+    assert (part["last_lat"], part["last_lng"]) == (33.40, -111.90)
+
+
+def test_an_uncut_visit_keeps_its_last_position():
+    visit = {**GYM, "started_at": phx(11, 10), "ended_at": phx(11, 12)}
+    (start, end), = NINE_TO_FIVE.clip(visit["started_at"], visit["ended_at"])
+    assert clip_visit(visit, start, end)["last_lat"] == 33.41
 
 
 # --- reading records from the database ---------------------------------------
@@ -121,21 +151,31 @@ def visits(*spans):
     return [{"id": str(i), "started_at": s, "ended_at": e} for i, (s, e) in enumerate(spans)]
 
 
-def test_skips_records_outside_the_hours_and_keeps_reading():
-    cursor = FakeCursor(visits(
+def test_skips_visits_outside_the_hours_and_cuts_the_rest_newest_first():
+    cursor = FakeCursor(visits(  # newest first, as the endpoints sort them
         (phx(11, 23), phx(11, 23, 30)),  # night: hidden
-        (phx(11, 14), phx(11, 15)),
+        (phx(11, 16, 45), phx(11, 19)),  # cut to 16:45-17:00
         (phx(10, 2), phx(10, 3)),  # night: hidden
-        (phx(10, 10), phx(10, 11)),
-        (phx(9, 10), phx(9, 11)),
+        (phx(9, 16), phx(10, 10)),  # across a night: two parts
     ))
-    kept = asyncio.run(collect_within_hours(cursor, NINE_TO_FIVE, 2, "started_at", "ended_at"))
-    assert [v["id"] for v in kept] == ["1", "3"]
+    kept = asyncio.run(collect_within_hours(cursor, NINE_TO_FIVE, 10, "started_at", "ended_at"))
+    assert [(v["id"], v["started_at"], v["ended_at"]) for v in kept] == [
+        ("1", phx(11, 16, 45), phx(11, 17)),
+        ("3", phx(10, 9), phx(10, 10)),
+        ("3", phx(9, 16), phx(9, 17)),
+    ]
     assert cursor.limited_to == SHARING_HOURS_MAX_SCAN
 
 
-def test_without_hours_it_returns_the_first_records_unchanged():
-    cursor = FakeCursor(visits(*[(phx(11, h), phx(11, h)) for h in (1, 2, 3)]))
-    kept = asyncio.run(collect_within_hours(cursor, None, 2, "started_at", "ended_at"))
+def test_stops_at_the_limit():
+    cursor = FakeCursor(visits(*[(phx(11, h), phx(11, h, 30)) for h in (15, 14, 13, 12)]))
+    kept = asyncio.run(collect_within_hours(cursor, NINE_TO_FIVE, 2, "started_at", "ended_at"))
     assert [v["id"] for v in kept] == ["0", "1"]
+
+
+def test_without_hours_it_returns_the_first_records_unchanged():
+    records = visits(*[(phx(11, h), phx(11, h)) for h in (1, 2, 3)])
+    cursor = FakeCursor(records)
+    kept = asyncio.run(collect_within_hours(cursor, None, 2, "started_at", "ended_at"))
+    assert kept == records[:2]
     assert cursor.limited_to == 2

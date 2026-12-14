@@ -465,24 +465,37 @@ class SharingHours:
     """The hours an owner shares with one friend, in the owner's local time.
 
     get_sharing_filter decides *when* a friend may look. This decides *what* they
-    see: a reading only if it happened inside these hours, a visit only if its
-    whole span fits inside one block of them.
+    see: readings taken inside these hours, and the parts of visits inside them.
+    At the gym from 4:45 to 7:00 with hours of 9 to 5, a friend sees 4:45 to 5:00.
     """
 
     start: int  # local hour the hours open, 0-23
     end: int  # local hour they close, 1-24; smaller than start when they run overnight
     timezone: str
 
-    def covers(self, start_iso: str, end_iso: Optional[str] = None) -> bool:
+    def clip(self, start_iso: str, end_iso: Optional[str] = None) -> List[Tuple[datetime, datetime]]:
+        """The parts of start..end inside the sharing hours, earliest first.
+
+        A moment (no end, or end equal to start) comes back as [(start, start)]
+        if it's inside the hours, otherwise [].
+        """
         tz = ZoneInfo(self.timezone)
         start = datetime.fromisoformat(start_iso.replace("Z", "+00:00")).astimezone(tz)
         end = datetime.fromisoformat(end_iso.replace("Z", "+00:00")).astimezone(tz) if end_iso else start
+        length = timedelta(hours=(self.end - self.start) % 24)
         # The block of hours that opened most recently at or before `start`.
         opened = start.replace(hour=self.start, minute=0, second=0, microsecond=0)
         if opened > start:
             opened -= timedelta(days=1)
-        closes = opened + timedelta(hours=(self.end - self.start) % 24)
-        return start < closes and end <= closes
+        if end <= start:
+            return [(start, start)] if start < opened + length else []
+        parts: List[Tuple[datetime, datetime]] = []
+        while opened < end:
+            part_start, part_end = max(start, opened), min(end, opened + length)
+            if part_start < part_end:
+                parts.append((part_start, part_end))
+            opened += timedelta(days=1)
+        return parts
 
 
 def sharing_hours_for(friendship: dict, owner_id: str, owner_timezone: str) -> Optional[SharingHours]:
@@ -503,17 +516,34 @@ async def collect_within_hours(
     start_field: str,
     end_field: Optional[str] = None,
 ) -> List[dict]:
-    """Read a sorted cursor and keep up to `limit` records inside the sharing hours."""
+    """Read a cursor sorted newest first and keep up to `limit` records inside the sharing hours.
+
+    Records with an end_field (visits) are cut to the parts inside the hours.
+    """
     cursor = cursor.limit(limit if hours is None else SHARING_HOURS_MAX_SCAN)
     kept: List[dict] = []
     async for record in cursor:
-        start = record.get(start_field)
-        end = record.get(end_field) if end_field else None
-        if hours is None or (start and hours.covers(start, end)):
+        if hours is None:
             kept.append(record)
-            if len(kept) >= limit:
-                break
-    return kept
+        elif record.get(start_field):
+            parts = hours.clip(record[start_field], record.get(end_field) if end_field else None)
+            if end_field:
+                kept.extend(clip_visit(record, s, e) for s, e in reversed(parts))
+            elif parts:
+                kept.append(record)
+        if len(kept) >= limit:
+            break
+    return kept[:limit]
+
+
+def clip_visit(visit: dict, start: datetime, end: datetime) -> dict:
+    """A copy of the visit cut to start..end."""
+    part = {**visit, "started_at": utc_iso(start), "ended_at": utc_iso(end)}
+    original_end = visit.get("ended_at")
+    if original_end and end < datetime.fromisoformat(original_end.replace("Z", "+00:00")):
+        # Readings after `end` moved last_lat/last_lng; don't reveal where they were after the hours.
+        part["last_lat"], part["last_lng"] = visit.get("center_lat"), visit.get("center_lng")
+    return part
 
 
 def hash_password(plain: str) -> str:
@@ -1353,10 +1383,13 @@ async def get_day_narrative(
     target_name = clean_display_name(target_user.get("display_name") or "They")
 
     cursor = visits_col.find(query, {"_id": 0}).sort("started_at", 1)
-    visits = [
-        visit async for visit in cursor
-        if hours is None or hours.covers(visit["started_at"], visit.get("ended_at"))
-    ]
+    visits = [visit async for visit in cursor]
+    if hours is not None:
+        visits = [
+            clip_visit(visit, s, e)
+            for visit in visits
+            for s, e in hours.clip(visit["started_at"], visit.get("ended_at"))
+        ]
 
     if not visits:
         return {"narrative": f"Nothing logged from {target_name} in the last 12 hours."}
