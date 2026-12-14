@@ -20,6 +20,7 @@ import re
 import time
 import uuid
 from collections import defaultdict, deque
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Deque, Dict, List, Literal, Optional, Tuple, Union
@@ -452,6 +453,67 @@ async def get_sharing_filter(friendship: dict, owner_id: str, owner_doc: Optiona
         return "BLOCKED"
     delay_min = SCOPE_TO_MINUTES.get(scope, 10)
     return utc_now() - timedelta(minutes=delay_min)
+
+
+# A friend's request reads at most this many records looking for ones inside the
+# owner's sharing hours, so one request can't scan a whole history.
+SHARING_HOURS_MAX_SCAN = 2000
+
+
+@dataclass(frozen=True)
+class SharingHours:
+    """The hours an owner shares with one friend, in the owner's local time.
+
+    get_sharing_filter decides *when* a friend may look. This decides *what* they
+    see: a reading only if it happened inside these hours, a visit only if its
+    whole span fits inside one block of them.
+    """
+
+    start: int  # local hour the hours open, 0-23
+    end: int  # local hour they close, 1-24; smaller than start when they run overnight
+    timezone: str
+
+    def covers(self, start_iso: str, end_iso: Optional[str] = None) -> bool:
+        tz = ZoneInfo(self.timezone)
+        start = datetime.fromisoformat(start_iso.replace("Z", "+00:00")).astimezone(tz)
+        end = datetime.fromisoformat(end_iso.replace("Z", "+00:00")).astimezone(tz) if end_iso else start
+        # The block of hours that opened most recently at or before `start`.
+        opened = start.replace(hour=self.start, minute=0, second=0, microsecond=0)
+        if opened > start:
+            opened -= timedelta(days=1)
+        closes = opened + timedelta(hours=(self.end - self.start) % 24)
+        return start < closes and end <= closes
+
+
+def sharing_hours_for(friendship: dict, owner_id: str, owner_timezone: str) -> Optional[SharingHours]:
+    """The hours owner_id shares with the other person, or None if they share all day."""
+    if f"freq_{owner_id}" not in friendship and f"enabled_{owner_id}" not in friendship:
+        return None  # legacy scope settings have no hours
+    start = int(friendship.get(f"window_start_{owner_id}", 0))
+    end = int(friendship.get(f"window_end_{owner_id}", 24))
+    if start == 0 and end == 24:
+        return None
+    return SharingHours(start=start, end=end, timezone=owner_timezone)
+
+
+async def collect_within_hours(
+    cursor: Any,
+    hours: Optional[SharingHours],
+    limit: int,
+    start_field: str,
+    end_field: Optional[str] = None,
+) -> List[dict]:
+    """Read a sorted cursor and keep up to `limit` records inside the sharing hours."""
+    cursor = cursor.limit(limit if hours is None else SHARING_HOURS_MAX_SCAN)
+    kept: List[dict] = []
+    async for record in cursor:
+        start = record.get(start_field)
+        end = record.get(end_field) if end_field else None
+        if hours is None or (start and hours.covers(start, end)):
+            kept.append(record)
+            if len(kept) >= limit:
+                break
+    return kept
 
 
 def hash_password(plain: str) -> str:
@@ -917,11 +979,13 @@ async def list_friends(current_user: dict = Depends(get_current_user)) -> dict:
                 entry["last_seen"] = None
                 entry["sharing_status"] = "window"
             else:
-                last = await locations_col.find_one(
+                hours = sharing_hours_for(friendship, other_id, await timezone_for_user(other_id, other))
+                cursor = locations_col.find(
                     {"user_id": other_id, "timestamp": {"$lte": utc_iso(share)}},
                     {"_id": 0, "latitude": 0, "longitude": 0},
-                    sort=[("timestamp", -1)],
-                )
+                ).sort("timestamp", -1)
+                matches = await collect_within_hours(cursor, hours, 1, "timestamp")
+                last = matches[0] if matches else None
                 if last:
                     entry["last_seen"] = {
                         "place_name": last.get("place_name"),
@@ -1110,6 +1174,7 @@ async def get_timeline(
     target_id = validate_uuid(user_id, "user_id") if user_id else current_user["id"]
     target_user: Optional[dict] = None
     query: Dict[str, Any] = {"user_id": target_id}
+    hours: Optional[SharingHours] = None
 
     if target_id != current_user["id"]:
         pair = pair_key(current_user["id"], target_id)
@@ -1125,13 +1190,12 @@ async def get_timeline(
         if share == "OUTSIDE_WINDOW":
             return {"visits": [], "blocked": True, "reason": "window", "timezone": target_timezone}
         query["ended_at"] = {"$lte": utc_iso(share)}
+        hours = sharing_hours_for(friendship, target_id, target_timezone)
     else:
         target_timezone = await timezone_for_user(target_id, current_user)
 
-    cursor = visits_col.find(query, {"_id": 0}).sort("started_at", -1).limit(limit)
-    visits: List[dict] = []
-    async for visit in cursor:
-        visits.append(visit)
+    cursor = visits_col.find(query, {"_id": 0}).sort("started_at", -1)
+    visits = await collect_within_hours(cursor, hours, limit, "started_at", "ended_at")
 
     # Home/Work labels are inferences, so only the owner sees them.
     place_type_by_visit: Dict[str, str] = {}
@@ -1204,6 +1268,7 @@ async def get_latest_location(
 ) -> Optional[dict]:
     target_id = validate_uuid(user_id, "user_id") if user_id else current_user["id"]
     query: Dict[str, Any] = {"user_id": target_id}
+    hours: Optional[SharingHours] = None
 
     if target_id != current_user["id"]:
         pair = pair_key(current_user["id"], target_id)
@@ -1216,8 +1281,11 @@ async def get_latest_location(
         if share in {"BLOCKED", "OUTSIDE_WINDOW"}:
             return None
         query["timestamp"] = {"$lte": utc_iso(share)}
+        hours = sharing_hours_for(friendship, target_id, await timezone_for_user(target_id, target_user))
 
-    return await locations_col.find_one(query, {"_id": 0}, sort=[("timestamp", -1)])
+    cursor = locations_col.find(query, {"_id": 0}).sort("timestamp", -1)
+    matches = await collect_within_hours(cursor, hours, 1, "timestamp")
+    return matches[0] if matches else None
 
 
 @api.get("/locations/recent")
@@ -1228,6 +1296,7 @@ async def recent_locations(
 ) -> List[dict]:
     target_id = validate_uuid(user_id, "user_id") if user_id else current_user["id"]
     query: Dict[str, Any] = {"user_id": target_id}
+    hours: Optional[SharingHours] = None
 
     if target_id != current_user["id"]:
         pair = pair_key(current_user["id"], target_id)
@@ -1240,9 +1309,10 @@ async def recent_locations(
         if share in {"BLOCKED", "OUTSIDE_WINDOW"}:
             return []
         query["timestamp"] = {"$lte": utc_iso(share)}
+        hours = sharing_hours_for(friendship, target_id, await timezone_for_user(target_id, target_user))
 
-    cursor = locations_col.find(query, {"_id": 0}).sort("timestamp", -1).limit(limit)
-    return [ping async for ping in cursor]
+    cursor = locations_col.find(query, {"_id": 0}).sort("timestamp", -1)
+    return await collect_within_hours(cursor, hours, limit, "timestamp")
 
 
 @api.get("/locations/narrative/{user_id}")
@@ -1256,6 +1326,7 @@ async def get_day_narrative(
         "user_id": target_id,
         "started_at": {"$gte": utc_iso(utc_now() - timedelta(hours=12))},
     }
+    hours: Optional[SharingHours] = None
 
     if target_id != current_user["id"]:
         pair = pair_key(current_user["id"], target_id)
@@ -1273,6 +1344,7 @@ async def get_day_narrative(
         if share == "OUTSIDE_WINDOW":
             return {"narrative": f"{target_user.get('display_name', 'This friend')} is outside the sharing window right now."}
         query["ended_at"] = {"$lte": utc_iso(share)}
+        hours = sharing_hours_for(friendship, target_id, await timezone_for_user(target_id, target_user))
     else:
         target_user = await users_col.find_one({"id": target_id}, {"_id": 0, "display_name": 1, "timezone": 1})
         if not target_user:
@@ -1281,7 +1353,10 @@ async def get_day_narrative(
     target_name = clean_display_name(target_user.get("display_name") or "They")
 
     cursor = visits_col.find(query, {"_id": 0}).sort("started_at", 1)
-    visits = [visit async for visit in cursor]
+    visits = [
+        visit async for visit in cursor
+        if hours is None or hours.covers(visit["started_at"], visit.get("ended_at"))
+    ]
 
     if not visits:
         return {"narrative": f"Nothing logged from {target_name} in the last 12 hours."}

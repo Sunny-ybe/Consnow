@@ -142,7 +142,7 @@ Every friendship stores per-user grants. The current user controls what they sha
 **New model** (takes precedence when keys exist):
 - `enabled_{uid}` — bool master switch
 - `freq_{uid}` — delay: `10m | 30m | 1h | 6h | 12h | 24h`
-- `window_start_{uid}` / `window_end_{uid}` — hour range (UTC) when data is visible
+- `window_start_{uid}` / `window_end_{uid}` — sharing hours in the owner's time zone: a friend can look only during them, and sees only data recorded inside them
 
 **Legacy model** (fallback):
 - `scope_{uid}` — `10m | 1h | 6h | 12h | 24h | off`
